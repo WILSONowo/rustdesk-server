@@ -1,14 +1,35 @@
-# IPv6 peer negotiation on the 1.1.16 baseline
+# Native UDP and IPv6 negotiation on the 1.1.16 baseline
 
 hbbs forwards the existing `socket_addr_v6` fields used by official RustDesk
-1.4.9 and 1.5.0 clients. This does not introduce a new client transport or require
+1.4.9 and newer clients. The beta7 server also supports the native UDP exchange
+used by 1.5.5. These features do not require
 custom client packages. The negotiated IPv6 data path is UDP/KCP, independently
 of whether the clients reach hbbs over IPv4 or IPv6.
 
 The protocol submodule is pinned to a commit in `WILSONowo/hbb_common` based on
-the dependency shipped with official Server 1.1.16. Only additive IPv6 fields
-and `force_relay` flags are backported, using upstream field numbers. This is
-not a dependency upgrade to the development version of Server 1.1.17.
+the dependency shipped with official Server 1.1.16. It retains upstream wire
+numbers for IPv6, relay policy, `PunchHoleRequest.udp_port` (7),
+`PunchHole.udp_port` (4) and `PunchHoleResponse.is_udp` (9).
+
+## Native UDP negotiation
+
+1. A controller sends `TestNatRequest` on the hbbs UDP port (21116 by default).
+   The reply contains the observed source port. No new listener or STUN service
+   is needed. The normal TCP NAT check stays independent.
+2. The controller includes this port in its TCP punch request. hbbs checks the
+   observed endpoint against the TCP source IP and the peer's address family.
+   A different egress IP, an expired probe or a blocked policy suppresses the
+   port. The independent IPv6 offer still follows the rules below.
+3. The controlled peer sends `PunchHoleSent` from its punch socket. hbbs checks
+   the pending route, peer ID and registered IP, then replies once on the
+   original control stream with the observed peer address and `is_udp=true`.
+   An older peer can still answer over TCP.
+
+Probe endpoints and UDP offers are valid for 12 seconds. The probe cache holds
+at most 8,192 endpoints. The server accepts up to 128 probes per source IP and
+4,096 in total per one-second window. A shared egress can hit these limits.
+The protocol cannot supply a missing client-side IPv6 candidate or override
+the client's public STUN list.
 
 ## Behavior
 
@@ -34,6 +55,12 @@ not a dependency upgrade to the development version of Server 1.1.17.
 
 ## Diagnostics
 
+With debug logging, compare `punch_offer` with `udp_punch`, `punch_response`
+and `relay_response` for the same control endpoint. The offer records the
+requested and forwarded transports, address-family match and relay policy.
+`relay_policy=none` means hbbs did not require a relay. A peer can still request
+one. A matched UDP reply confirms signaling only.
+
 Set `RUST_LOG=info,hbbs=debug` when starting hbbs. Look for `ipv6_candidate`:
 
 ```text
@@ -55,14 +82,21 @@ With native build prerequisites installed, set `DATABASE_URL` to a SQLite build
 schema containing the `peer` table (the repository's `db_v2.sqlite3` can be used):
 
 ```sh
-export DATABASE_URL="sqlite://$PWD/db_v2.sqlite3"
+schema=$(mktemp)
+cp db_v2.sqlite3 "$schema"
+export DATABASE_URL="sqlite://$schema"
+cargo test --locked -p hbb_common --lib test_mangle
 cargo test --locked -p hbbs --all-targets -- --test-threads=1
+rm -f "$schema"
 ```
 
 `tests/ipv6_negotiation.rs` starts isolated hbbs processes and simulates official
 wire messages over TCP/UDP/WebSocket, including the signed encrypted handshake.
 It covers normal, LAN and relay responses, missing/malformed candidates, legacy
 fallback fields, forced-relay policies and a policy change during negotiation.
+The UDP tests check IPv4 and IPv6 loopback probes, verify that unrelated
+replies do not consume a pending request and exchange datagrams in both
+directions between two loopback sockets using the negotiated endpoints.
 The documentation-prefix IPv6 candidates in these tests are deliberately not
 contacted: these tests verify signaling, not Internet reachability.
 

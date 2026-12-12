@@ -2,6 +2,7 @@ use crate::common::*;
 use crate::peer::*;
 use crate::secure_tcp::SecureTcp;
 use crate::relay_scheduler::Scheduler;
+use crate::udp_punch::{Offer, Probes};
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
@@ -61,6 +62,7 @@ struct PunchSink {
     // Only accept return candidates for a request that forwarded a valid offer.
     // Keep this with the existing pending connection, not in an unbounded cache.
     ipv6_offered: bool,
+    udp: Option<Offer>,
 }
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
@@ -89,6 +91,15 @@ fn validate_relay_response(uuid: &str, relay_server: &str) -> Result<(), &'stati
         return Ok(());
     }
     validate_relay_uuid(uuid)
+}
+
+fn relay_request_for_peer(mut request: RequestRelay, addr: SocketAddr) -> RequestRelay {
+    request.socket_addr = AddrMangle::encode(addr).into();
+    request.token.clear();
+    // Backport #756. The server's older schema preserves newer fields as unknowns.
+    request.mut_unknown_fields().remove(9); // control_permissions
+    request.mut_unknown_fields().remove(10); // controlled_context
+    request
 }
 
 // An online query for about 5000 ids is the largest message a client sends here.
@@ -151,6 +162,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct RendezvousServer {
     tcp_punch: Arc<Mutex<HashMap<SocketAddr, PunchSink>>>,
+    udp_probes: Arc<Mutex<Probes>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -199,6 +211,7 @@ impl RendezvousServer {
         };
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            udp_probes: Default::default(),
             pm,
             tx: tx.clone(),
             relay_servers: Default::default(),
@@ -338,7 +351,7 @@ impl RendezvousServer {
                 res = socket.next() => {
                     match res {
                         Some(Ok((bytes, addr))) => {
-                            if let Err(err) = self.handle_udp(&bytes, addr.into(), socket, key).await {
+                            if let Err(err) = self.handle_udp(&bytes, addr.into(), socket).await {
                                 log::error!("udp failure: {}", err);
                                 return LoopFailure::UdpSocket;
                             }
@@ -398,7 +411,6 @@ impl RendezvousServer {
         bytes: &BytesMut,
         addr: SocketAddr,
         socket: &mut FramedSocket,
-        key: &str,
     ) -> ResultType<()> {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
@@ -503,12 +515,23 @@ impl RendezvousServer {
                     });
                     socket.send(&msg_out, addr).await?
                 }
-                Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+                Some(rendezvous_message::Union::TestNatRequest(_)) => {
+                    if self.udp_probes.lock().await.observe(addr, Instant::now()) {
+                        // Keep UDP replies small. Config updates travel on TCP.
+                        let mut reply = RendezvousMessage::new();
+                        reply.set_test_nat_response(TestNatResponse {
+                            port: addr.port().into(),
+                            ..Default::default()
+                        });
+                        allow_err!(socket.send(&reply, addr).await);
+                    }
+                }
+                Some(rendezvous_message::Union::PunchHoleRequest(_)) => {
                     // UDP PunchHoleRequest is intentionally unsupported.
                     // The supported client path sends PunchHoleRequest over TCP/WS.
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    self.handle_hole_sent(phs, addr, Some(socket)).await?;
+                    self.handle_udp_hole_sent(phs, addr).await;
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     self.handle_local_addr(la, addr, Some(socket)).await?;
@@ -567,12 +590,13 @@ impl RendezvousServer {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), PunchSink {
                             sink,
                             ipv6_offered: false,
+                            udp: None,
                         });
                     }
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
                 }
-                Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                Some(rendezvous_message::Union::RequestRelay(rf)) => {
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!(
                             "Drop RequestRelay from {addr}: {err} (length {})",
@@ -594,12 +618,12 @@ impl RendezvousServer {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), PunchSink {
                             sink,
                             ipv6_offered: false,
+                            udp: None,
                         });
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
-                        rf.socket_addr = AddrMangle::encode(addr).into();
-                        msg_out.set_request_relay(rf);
+                        msg_out.set_request_relay(relay_request_for_peer(rf, addr));
                         let peer_addr = peer.read().await.socket_addr;
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
                     }
@@ -614,6 +638,10 @@ impl RendezvousServer {
                         return false;
                     }
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
+                    log::debug!(
+                        "relay_response control={addr_b} peer_initiated={} ipv6={}",
+                        !rr.uuid.is_empty(), !rr.socket_addr_v6.is_empty()
+                    );
                     rr.socket_addr = Default::default();
                     // A NAT-symmetric target can initiate relaying without RequestRelay.
                     // Check that path too, including the client's default relay fallback.
@@ -640,7 +668,10 @@ impl RendezvousServer {
                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    allow_err!(self.handle_hole_sent(phs, addr, None).await);
+                    let route = AddrMangle::decode(&phs.socket_addr);
+                    log::debug!("punch_response control={route} transport=tcp");
+                    let msg = self.hole_response(phs, addr, false).await;
+                    self.send_to_tcp(msg, route).await;
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     allow_err!(self.handle_local_addr(la, addr, None).await);
@@ -720,38 +751,57 @@ impl RendezvousServer {
     }
 
     #[inline]
-    async fn handle_hole_sent<'a>(
+    async fn handle_udp_hole_sent(&mut self, mut phs: PunchHoleSent, addr: SocketAddr) {
+        let Some(control) = AddrMangle::try_decode(&phs.socket_addr).map(try_into_v4) else {
+            return;
+        };
+        // Match and consume atomically. A duplicate, late or unrelated datagram
+        // must never take a different request's sink or trigger a UDP reply.
+        let mut pending = self.tcp_punch.lock().await;
+        let Some(offer) = pending.get(&control).and_then(|p| p.udp.as_ref()) else {
+            return;
+        };
+        if !offer.matches(&phs.socket_addr, &phs.id, addr)
+            || ALWAYS_USE_RELAY.load(Ordering::SeqCst)
+        {
+            log::debug!("udp_punch result=ignored reason=policy_or_unmatched_peer");
+            return;
+        }
+        phs.relay_server.clone_from(&offer.relay);
+        let Some(request) = pending.remove(&control) else { return };
+        drop(pending);
+        let mut server = self.clone();
+        tokio::spawn(async move {
+            let mut msg = server.hole_response(phs, addr, true).await;
+            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) {
+                return;
+            }
+            Self::filter_candidate(&mut msg, control, request.ipv6_offered);
+            log::debug!("udp_punch control={control} result=matched reply_channel=tcp");
+            Self::send_to_sink(&mut Some(request.sink), msg).await;
+        });
+    }
+
+    async fn hole_response(
         &mut self,
         phs: PunchHoleSent,
         addr: SocketAddr,
-        socket: Option<&'a mut FramedSocket>,
-    ) -> ResultType<()> {
-        // punch hole sent from B, tell A that B is ready to be connected
-        let addr_a = AddrMangle::decode(&phs.socket_addr);
-        log::debug!(
-            "{} punch hole response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
-            &addr_a,
-            &addr
-        );
+        is_udp: bool,
+    ) -> RendezvousMessage {
         let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
             pk: self.get_pk(&phs.version, phs.id).await,
-            relay_server: phs.relay_server.clone(),
-            socket_addr_v6: if socket.is_none() { phs.socket_addr_v6 } else { Bytes::new() },
+            relay_server: phs.relay_server,
+            socket_addr_v6: phs.socket_addr_v6,
+            is_udp,
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
             p.set_nat_type(t);
         }
         msg_out.set_punch_hole_response(p);
-        if let Some(socket) = socket {
-            socket.send(&msg_out, addr_a).await?;
-        } else {
-            self.send_to_tcp(msg_out, addr_a).await;
-        }
-        Ok(())
+        msg_out
     }
 
     #[inline]
@@ -836,8 +886,16 @@ impl RendezvousServer {
             let mut msg_out = RendezvousMessage::new();
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
-            let force_relay = ALWAYS_USE_RELAY.load(Ordering::SeqCst)
-                || ph.force_relay || (peer_is_lan ^ is_lan);
+            let relay_policy = if ALWAYS_USE_RELAY.load(Ordering::SeqCst) {
+                Some("server")
+            } else if ph.force_relay {
+                Some("controller")
+            } else if peer_is_lan ^ is_lan {
+                Some("lan_mask")
+            } else {
+                None
+            };
+            let force_relay = relay_policy.is_some();
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
             if self.scheduler.is_some() && relay_server.is_empty() && force_relay {
                 msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -856,15 +914,15 @@ impl RendezvousServer {
             // IPv4 NAT type alone does not disable the client's independent
             // IPv6 path. FetchLocalAddr has no force_relay flag, so forced
             // requests must use PunchHole even when both public IPv4s match.
-            let same_intranet: bool = !force_relay && !ws
-                && (peer_is_lan && is_lan || {
-                    match (peer_addr, addr) {
-                        (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
-                        (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip(),
-                        _ => false,
-                    }
-                });
-            let socket_addr = AddrMangle::encode(addr).into();
+            let control = try_into_v4(addr);
+            let peer_ip = try_into_v4(peer_addr).ip();
+            let same_intranet = !force_relay && !ws
+                && ((peer_is_lan && is_lan) || control.ip() == peer_ip);
+            let socket_addr: Bytes = AddrMangle::encode(addr).into();
+            let port = u16::try_from(ph.udp_port).unwrap_or_default();
+            let udp_allowed = port > 0 && !force_relay && !ws && !same_intranet
+                && control.is_ipv4() == peer_ip.is_ipv4()
+                && self.udp_probes.lock().await.observed(control, port, Instant::now());
             let mut pending = self.tcp_punch.lock().await;
             let socket_addr_v6 = crate::ipv6::candidate(
                 ph.socket_addr_v6,
@@ -872,10 +930,27 @@ impl RendezvousServer {
                 if same_intranet { "fetch_local_addr" } else { "punch_hole" },
                 addr,
             );
-            if let Some(request) = pending.get_mut(&try_into_v4(addr)) {
+            let mut udp_port = 0;
+            if let Some(request) = pending.get_mut(&control) {
                 request.ipv6_offered = !socket_addr_v6.is_empty();
+                request.udp = udp_allowed.then(|| Offer {
+                    route: socket_addr.clone(),
+                    peer: peer_ip,
+                    id: id.clone(),
+                    relay: relay_server.clone(),
+                    created: Instant::now(),
+                });
+                if request.udp.is_some() {
+                    udp_port = i32::from(port);
+                }
             }
             drop(pending);
+            log::debug!(
+                "punch_offer control={control} udp_requested={} udp_forwarded={} ipv6={} ws={ws} lan={same_intranet} relay_policy={} symmetric={} same_family={}",
+                ph.udp_port != 0, udp_port != 0, !socket_addr_v6.is_empty(),
+                relay_policy.unwrap_or("none"), ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC),
+                control.is_ipv4() == peer_ip.is_ipv4()
+            );
             if same_intranet {
                 log::debug!(
                     "Fetch local addr {:?} {:?} request from {:?}",
@@ -899,6 +974,7 @@ impl RendezvousServer {
                 msg_out.set_punch_hole(PunchHole {
                     socket_addr,
                     nat_type: ph.nat_type,
+                    udp_port,
                     relay_server,
                     force_relay,
                     socket_addr_v6,
@@ -957,6 +1033,14 @@ impl RendezvousServer {
         let pending = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         let allowed = pending.as_ref().map(|p| p.ipv6_offered).unwrap_or(false)
             && !ALWAYS_USE_RELAY.load(Ordering::SeqCst);
+        Self::filter_candidate(msg, addr, allowed);
+        if pending.is_none() {
+            log::debug!("ipv6_candidate control={addr} result=not_sent reason=no_pending_request");
+        }
+        pending.map(|p| p.sink)
+    }
+
+    fn filter_candidate(msg: &mut RendezvousMessage, addr: SocketAddr, allowed: bool) {
         let candidate = match msg.union.as_mut() {
             Some(rendezvous_message::Union::PunchHoleResponse(p)) =>
                 Some((&mut p.socket_addr_v6, "punch_hole_response")),
@@ -967,10 +1051,6 @@ impl RendezvousServer {
         if let Some((raw, stage)) = candidate {
             *raw = crate::ipv6::candidate(std::mem::take(raw), allowed, stage, addr);
         }
-        if pending.is_none() {
-            log::debug!("ipv6_candidate control={addr} result=not_sent reason=no_pending_request");
-        }
-        pending.map(|p| p.sink)
     }
 
     #[inline]
@@ -1018,24 +1098,6 @@ impl RendezvousServer {
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
-        Ok(())
-    }
-
-    #[inline]
-    async fn handle_udp_punch_hole_request(
-        &mut self,
-        addr: SocketAddr,
-        ph: PunchHoleRequest,
-        key: &str,
-    ) -> ResultType<()> {
-        let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, false).await?;
-        self.tx.send(Data::Msg(
-            msg.into(),
-            match to_addr {
-                Some(addr) => addr,
-                None => addr,
-            },
-        ))?;
         Ok(())
     }
 

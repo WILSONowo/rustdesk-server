@@ -1,7 +1,7 @@
 //! Run the real hbbs with two simulated clients. Requests use the field numbers
-//! in the official 1.4.9/1.5.0 schema rather than our generated request setters.
+//! in the official 1.4.9 through 1.5.5 schemas rather than generated request setters.
 //! This verifies signaling, not the reachability of the advertised IPv6 hosts.
-use hbb_common::{protobuf::Message, rendezvous_proto::*, AddrMangle};
+use hbb_common::{protobuf::{Message, MessageFull}, rendezvous_proto::*, AddrMangle};
 use std::{
     fs,
     io::{Read, Write},
@@ -242,6 +242,180 @@ fn udp_receive(peer: &UdpSocket) -> RendezvousMessage {
     RendezvousMessage::parse_from_bytes(&raw[..n]).unwrap()
 }
 
+fn probe(server: &Server, ip: &str) -> UdpSocket {
+    let socket = UdpSocket::bind((ip, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    socket.send_to(&envelope(20, &[]), (ip, server.port)).unwrap();
+    let mut bytes = [0; 64];
+    let (len, from) = socket.recv_from(&mut bytes).unwrap();
+    assert_eq!(from.port(), server.port);
+    let reply = RendezvousMessage::parse_from_bytes(&bytes[..len]).unwrap();
+    assert_eq!(reply.test_nat_response().port, i32::from(socket.local_addr().unwrap().port()));
+    assert!(reply.test_nat_response().cu.is_none());
+    socket
+}
+
+// Encode the official 1.5.5 request independently of the server's .proto.
+fn udp_request(port: u16, v6: &[u8], force: bool, key: &[u8]) -> Vec<u8> {
+    let mut ph = bytes_field(1, PEER.as_bytes());
+    ph.extend([2 << 3, 1]);
+    ph.extend(bytes_field(3, key));
+    ph.extend(bytes_field(6, b"1.5.5"));
+    ph.push(7 << 3);
+    let mut n = port;
+    while n >= 128 {
+        ph.push((n as u8 & 127) | 128);
+        n >>= 7;
+    }
+    ph.push(n as u8);
+    ph.extend([8 << 3, u8::from(force)]);
+    ph.extend(bytes_field(10, v6));
+    envelope(8, &ph)
+}
+
+fn udp_reply(socket: &UdpSocket, server: &Server, route: &[u8], id: &str, v6: &[u8]) {
+    let mut reply = bytes_field(1, route);
+    reply.extend(bytes_field(2, id.as_bytes()));
+    reply.extend(bytes_field(3, b"untrusted.example:21117"));
+    reply.extend([4 << 3, 1]);
+    reply.extend(bytes_field(5, b"1.5.5"));
+    reply.extend(bytes_field(7, v6));
+    socket.send_to(&envelope(10, &reply), ("127.0.0.1", server.port)).unwrap();
+}
+
+#[test]
+fn dual_stack_probes_and_udp_rendezvous_allow_direct_datagrams_both_ways() {
+    let server = Server::start(false, false);
+    let registration = server.peer(false);
+    let a = probe(&server, "127.0.0.1");
+    let _v6 = probe(&server, "::1");
+    let mut client = server.connect();
+    let offer = candidate("2001:db8::1", 39001);
+    let answer = candidate("2001:db8::2", 39002);
+    send(&mut client, &udp_request(a.local_addr().unwrap().port(), &offer, false, b""));
+    let msg = udp_receive(&registration);
+    let ph = msg.punch_hole();
+    assert_eq!(ph.udp_port, i32::from(a.local_addr().unwrap().port()));
+    assert_eq!(ph.socket_addr_v6.as_ref(), offer);
+    assert_eq!(PunchHole::descriptor().field_by_name("udp_port").unwrap().number(), 4);
+    let mut controller = AddrMangle::decode(&ph.socket_addr);
+    assert_eq!(controller, client.local_addr().unwrap());
+    controller.set_port(ph.udp_port as u16);
+
+    // Registration and punch use different source ports on the controlled host.
+    let b = UdpSocket::bind("127.0.0.2:0").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    udp_reply(&b, &server, &[0xff; 16], PEER, &answer);
+    udp_reply(&a, &server, &ph.socket_addr, PEER, &answer);
+    udp_reply(&b, &server, &ph.socket_addr, "other-peer", &answer);
+    udp_reply(&b, &server, &ph.socket_addr, PEER, &answer);
+    udp_reply(&b, &server, &ph.socket_addr, PEER, &answer);
+    let msg = receive(&mut client);
+    let result = msg.punch_hole_response();
+    assert!(result.is_udp);
+    assert_eq!(PunchHoleResponse::descriptor().field_by_name("is_udp").unwrap().number(), 9);
+    assert_eq!(result.relay_server, RELAY);
+    assert_eq!(result.socket_addr_v6.as_ref(), answer);
+    let target = AddrMangle::decode(&result.socket_addr);
+    assert_eq!(target, b.local_addr().unwrap());
+    assert_eq!(controller, a.local_addr().unwrap());
+
+    a.send_to(b"probe", target).unwrap();
+    let mut buf = [0; 32];
+    let (n, from) = b.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], from), (&b"probe"[..], controller));
+    b.send_to(b"reply", controller).unwrap();
+    let (n, from) = a.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], from), (&b"reply"[..], target));
+}
+
+#[test]
+fn udp_requires_matching_probe_and_policy_and_keeps_tcp_fallback() {
+    let server = Server::start(false, false);
+    let peer = server.peer(false);
+    let a = probe(&server, "127.0.0.1");
+    let port = a.local_addr().unwrap().port();
+    let unobserved = if port == 65535 { 65534 } else { port + 1 };
+    for (requested, force, allowed) in [
+        (port, true, false), (port, false, true), (0, false, false), (unobserved, false, false),
+    ] {
+        let mut client = server.connect();
+        send(&mut client, &udp_request(requested, &[], force, b""));
+        let msg = udp_receive(&peer);
+        let ph = msg.punch_hole();
+        assert_eq!(ph.udp_port, if allowed { i32::from(port) } else { 0 });
+        assert_eq!(ph.force_relay, force);
+        if force {
+            server.reply(&ph.socket_addr, &[], 19);
+            assert_eq!(receive(&mut client).relay_response().relay_server, RELAY);
+        } else {
+            // Older peers ignore the UDP offer and answer over TCP.
+            server.reply(&ph.socket_addr, &[], 10);
+            let result = receive(&mut client);
+            assert!(!result.punch_hole_response().is_udp);
+            assert!(!result.punch_hole_response().socket_addr.is_empty());
+        }
+    }
+}
+
+#[test]
+fn mixed_families_preserve_ipv6_without_advertising_a_mismatched_udp_port() {
+    let server = Server::start(false, false);
+    let peer = server.peer(false);
+    let a = probe(&server, "::1");
+    let mut client = TcpStream::connect(("::1", server.port)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let offer = candidate("2001:db8::1", 39001);
+    send(&mut client, &udp_request(a.local_addr().unwrap().port(), &offer, false, b""));
+    let msg = udp_receive(&peer);
+    let ph = msg.punch_hole();
+    assert_eq!(ph.udp_port, 0);
+    assert_eq!(ph.socket_addr_v6.as_ref(), offer);
+    assert!(!ph.force_relay);
+    server.reply(&ph.socket_addr, &offer, 19);
+    assert_eq!(returned(&receive(&mut client)), offer);
+}
+
+#[test]
+fn udp_does_not_override_changed_relay_policy() {
+    let server = Server::start(false, false);
+    let peer = server.peer(false);
+    let a = probe(&server, "127.0.0.1");
+    let mut client = server.connect();
+    send(&mut client, &udp_request(a.local_addr().unwrap().port(), &[], false, b""));
+    let msg = udp_receive(&peer);
+    let ph = msg.punch_hole();
+    assert!(ph.udp_port > 0);
+    server.force_relay_now();
+    udp_reply(&peer, &server, &ph.socket_addr, PEER, &[]);
+    let _barrier = probe(&server, "127.0.0.1");
+    server.reply(&ph.socket_addr, &[], 19);
+    assert_eq!(receive(&mut client).relay_response().relay_server, RELAY);
+}
+
+#[test]
+fn relay_keeps_routing_but_drops_credentials_and_client_policy() {
+    let server = Server::start(false, false);
+    let peer = server.peer(false);
+    let mut client = server.connect();
+    let mut payload = bytes_field(1, PEER.as_bytes());
+    payload.extend(bytes_field(2, b"session-id"));
+    payload.extend(bytes_field(4, RELAY.as_bytes()));
+    payload.extend(bytes_field(8, b"synthetic-token"));
+    payload.extend(bytes_field(9, &[8, 2]));
+    payload.extend(bytes_field(10, &[10, 1, 65]));
+    payload.extend(bytes_field(11, b"switch-code"));
+    send(&mut client, &envelope(18, &payload));
+    let msg = udp_receive(&peer);
+    let rf = msg.request_relay();
+    assert_eq!(rf.uuid, "session-id");
+    assert_eq!(AddrMangle::decode(&rf.socket_addr), client.local_addr().unwrap());
+    assert!(rf.token.is_empty());
+    assert!(rf.unknown_fields().get(9).is_none());
+    assert!(rf.unknown_fields().get(10).is_none());
+    assert!(rf.unknown_fields().get(11).is_some());
+}
+
 fn forwarded(message: RendezvousMessage, lan: bool) -> (Vec<u8>, Vec<u8>, bool) {
     match message.union.unwrap() {
         rendezvous_message::Union::PunchHole(p) if !lan => {
@@ -368,8 +542,12 @@ fn websocket_requests_do_not_enable_the_native_ipv6_path() {
     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{}", server.port + 2), stream).unwrap();
     let valid = candidate("2001:db8::1", 41001);
-    ws.send(tungstenite::Message::Binary(request("1.5.0", &valid, false).into())).unwrap();
-    let (route, actual, _) = forwarded(udp_receive(&peer), false);
+    let a = probe(&server, "127.0.0.1");
+    let request = udp_request(a.local_addr().unwrap().port(), &valid, false, b"");
+    ws.send(tungstenite::Message::Binary(request.into())).unwrap();
+    let message = udp_receive(&peer);
+    assert_eq!(message.punch_hole().udp_port, 0);
+    let (route, actual, _) = forwarded(message, false);
     assert!(actual.is_empty());
     server.reply(&route, &valid, 19);
     let response = RendezvousMessage::parse_from_bytes(&ws.read().unwrap().into_data()).unwrap();
@@ -378,6 +556,11 @@ fn websocket_requests_do_not_enable_the_native_ipv6_path() {
 
 #[test]
 fn signed_encrypted_api_login_signaling_preserves_ipv6_candidates() {
+    encrypted_exchange(false);
+    encrypted_exchange(true);
+}
+
+fn encrypted_exchange(udp: bool) {
     use hbb_common::{bytes::BytesMut, tcp::Encrypt};
     use sodiumoxide::crypto::{box_, secretbox, sign};
     sodiumoxide::init().unwrap();
@@ -400,14 +583,27 @@ fn signed_encrypted_api_login_signaling_preserves_ipv6_candidates() {
     let mut cipher = Encrypt::new(key);
     let a = candidate("2001:db8::a", 41001);
     let b = candidate("2001:db8::b", 41002);
-    send(&mut client, &cipher.enc(&request_with_key("1.5.0", &a, false, public.trim().as_bytes())));
-    let (route, actual, _) = forwarded(udp_receive(&peer), false);
+    let socket = udp.then(|| probe(&server, "127.0.0.1"));
+    let request = if let Some(socket) = &socket {
+        udp_request(socket.local_addr().unwrap().port(), &a, false, public.trim().as_bytes())
+    } else {
+        request_with_key("1.5.0", &a, false, public.trim().as_bytes())
+    };
+    send(&mut client, &cipher.enc(&request));
+    let msg = udp_receive(&peer);
+    assert_eq!(msg.punch_hole().udp_port != 0, udp);
+    let (route, actual, _) = forwarded(msg, false);
     assert_eq!(actual, a);
-    server.reply(&route, &b, 10);
+    if udp {
+        udp_reply(&peer, &server, &route, PEER, &b);
+    } else {
+        server.reply(&route, &b, 10);
+    }
     let mut bytes = BytesMut::from(receive_bytes(&mut client).as_slice());
     cipher.dec(&mut bytes).unwrap();
     let response = RendezvousMessage::parse_from_bytes(&bytes).unwrap();
     assert_eq!(returned(&response), b);
+    assert_eq!(response.punch_hole_response().is_udp, udp);
     assert!(!response.punch_hole_response().pk.is_empty());
 }
 
