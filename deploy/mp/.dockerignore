@@ -1,0 +1,6 @@
+**
+!bin/
+!bin/hbbs
+!bin/hbbr
+!bin/rustdesk-utils
+!launch.sh

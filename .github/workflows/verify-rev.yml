@@ -1,0 +1,23 @@
+name: Verify Rev candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/rev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Check server and migration
+        run: |
+          test ! -e .env && test ! -e db_v2.sqlite3
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$(git rev-parse HEAD:libs/hbb_common)"
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 test --release --locked -- --test-threads=1
+          cd deploy/production
+          python3 -B -m unittest -v test_migrate

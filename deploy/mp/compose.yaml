@@ -1,0 +1,86 @@
+name: rustdeskrev-mp51
+
+x-runtime: &runtime
+  image: rustdeskrev/server:1.1.16-beta7-mp5.1
+  pull_policy: never
+  network_mode: host
+  user: "10001:10001"
+  init: true
+  ulimits:
+    nofile:
+      soft: 4096
+      hard: 4096
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+  restart: unless-stopped
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  hbbs:
+    <<: *runtime
+    command: ["hbbs"]
+    environment:
+      MP_ID_PORT: "${MP_ID_PORT:-22116}"
+      MP_RELAY_PORT: "${MP_RELAY_PORT:-22117}"
+      MP_RELAYS: "${MP_RELAYS:?Set MP_RELAYS to the reachable relay host and port}"
+      MP_RELAY_CANDIDATES: "${MP_RELAY_CANDIDATES:-N}"
+      MP_SECONDARY_PROBE: "${MP_SECONDARY_PROBE:-Y}"
+      MP_QUIC_RELAY: "${MP_QUIC_RELAY:-N}"
+      MP_CONGESTION: "${MP_CONGESTION:-bbr}"
+      MP_RESEEK: "${MP_RESEEK:-Y}"
+      MP_FRAME_STREAMS: "${MP_FRAME_STREAMS:-Y}"
+      MP_INITIAL_PROBE: "${MP_INITIAL_PROBE:-Y}"
+      MP_PREDICTABLE_NAT: "${MP_PREDICTABLE_NAT:-Y}"
+      MP_BACKUP_CONTROL: "${MP_BACKUP_CONTROL:-Y}"
+      DISABLE_MULTIPATH: "${DISABLE_MULTIPATH:-N}"
+      ALWAYS_USE_RELAY: "${ALWAYS_USE_RELAY:-N}"
+      DISABLE_UPDATE_CHECK: "Y"
+    volumes:
+      - state:/state
+      - public:/public
+    healthcheck:
+      test: ["CMD", "rdmp", "check-hbbs"]
+      interval: 20s
+      start_interval: 2s
+      start_period: 30s
+      timeout: 4s
+      retries: 3
+
+  hbbr:
+    <<: *runtime
+    command: ["hbbr"]
+    working_dir: /relay
+    environment:
+      TOTAL_BANDWIDTH: "${MP_TOTAL_BANDWIDTH:-1024}"
+      SINGLE_BANDWIDTH: "${MP_SINGLE_BANDWIDTH:-128}"
+      LIMIT_SPEED: "${MP_LIMIT_SPEED:-32}"
+      MP_RELAY_PORT: "${MP_RELAY_PORT:-22117}"
+      MP_QUIC_RELAY: "${MP_QUIC_RELAY:-N}"
+      DISABLE_MULTIPATH: "${DISABLE_MULTIPATH:-N}"
+      ALWAYS_USE_RELAY: "${ALWAYS_USE_RELAY:-N}"
+    volumes:
+      - public:/public:ro
+      - relay:/relay
+    depends_on:
+      hbbs:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "rdmp", "check-hbbr"]
+      interval: 20s
+      start_interval: 2s
+      start_period: 15s
+      timeout: 4s
+      retries: 3
+
+volumes:
+  state:
+  public:
+  relay:

@@ -1,0 +1,12 @@
+{
+  "driver": "systemd",
+  "role": "hbbr",
+  "port": 21117,
+  "service": "rustdesk-hbbr.service",
+  "installed": "/opt/rustdesk-relay/bin/hbbr",
+  "binary": "/opt/releases/mp51/bin-static/hbbr",
+  "sha256": "REPLACE_WITH_VERIFIED_BINARY_SHA256",
+  "preserve": [
+    "/opt/rustdesk-relay/config/hbbr.env"
+  ]
+}

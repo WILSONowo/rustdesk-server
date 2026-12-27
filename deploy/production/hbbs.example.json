@@ -1,0 +1,25 @@
+{
+  "driver": "compose",
+  "role": "hbbs",
+  "port": 21116,
+  "service": "hbbs",
+  "project": "rustdesk",
+  "files": [
+    "/opt/rustdesk/compose.yaml"
+  ],
+  "env_files": [
+    "/opt/rustdesk/.env"
+  ],
+  "installed": "/usr/local/bin/hbbs",
+  "binary": "/opt/releases/mp51/bin-static/hbbs",
+  "sha256": "REPLACE_WITH_VERIFIED_BINARY_SHA256",
+  "identity": "/opt/rustdesk/data",
+  "databases": [
+    "/opt/rustdesk/data/db_v2.sqlite3"
+  ],
+  "preserve": [
+    "/opt/rustdesk/config",
+    "/opt/rustdesk/geoip",
+    "/opt/rustdesk/relay-monitor"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "driver": "systemd",
+  "role": "hbbs",
+  "port": 21116,
+  "service": "standby-hbbs.service",
+  "installed": "/opt/rustdesk-standby/hbbs",
+  "binary": "/opt/releases/mp51/bin-static/hbbs",
+  "sha256": "REPLACE_WITH_VERIFIED_BINARY_SHA256",
+  "identity": "/var/lib/standby-hbbs",
+  "databases": [
+    "/var/lib/standby-hbbs/db_v2.sqlite3"
+  ],
+  "preserve": [
+    "/etc/systemd/system/standby-hbbs.service"
+  ]
+}
