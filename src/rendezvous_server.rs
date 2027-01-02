@@ -268,21 +268,10 @@ impl RendezvousServer {
             } else {
                 test_addr.parse()?
             };
-            tokio::spawn(async move {
-                if let Err(err) = test_hbbs(test_addr).await {
-                    if test_addr.is_ipv6() && test_addr.ip().is_unspecified() {
-                        let mut test_addr = test_addr;
-                        test_addr.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-                        if let Err(err) = test_hbbs(test_addr).await {
-                            log::error!("Failed to run hbbs test with {test_addr}: {err}");
-                            std::process::exit(1);
-                        }
-                    } else {
-                        log::error!("Failed to run hbbs test with {test_addr}: {err}");
-                        std::process::exit(1);
-                    }
-                }
-            });
+            if test_addr.is_ipv6() && test_addr.ip().is_unspecified() {
+                tokio::spawn(monitor_hbbs(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), test_addr.port())));
+            }
+            tokio::spawn(monitor_hbbs(test_addr));
         };
         let main_task = async move {
             loop {
@@ -1673,8 +1662,19 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     }
 }
 
-// temp solution to solve udp socket failure
-async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+// Probe sockets are independent of the bound listeners owned by io_loop.
+async fn monitor_hbbs(addr: SocketAddr) {
+    let mut delay = 1;
+    loop {
+        if let Err(err) = test_hbbs(addr, &mut delay).await {
+            log::warn!("UDP self-check {addr} degraded: {err}; retry in {delay}s");
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay = (delay * 2).min(60);
+    }
+}
+
+async fn test_hbbs(addr: SocketAddr, delay: &mut u64) -> ResultType<()> {
     let mut addr = addr;
     if addr.ip().is_unspecified() {
         addr.set_ip(if addr.is_ipv4() {
@@ -1701,10 +1701,16 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
               }
               socket.send(&msg_out, addr).await?;
           }
-          Some(Ok((bytes, _))) = socket.next() => {
-              if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
-                 log::trace!("Recv {:?} of test_hbbs", msg_in);
-                 last_time_recv = Instant::now();
+          reply = socket.next() => {
+              let Some(packet) = reply else { bail!("UDP probe socket closed"); };
+              let (bytes, from) = packet?;
+              if from == addr && matches!(RendezvousMessage::parse_from_bytes(&bytes).ok().and_then(|m| m.union),
+                  Some(rendezvous_message::Union::RegisterPeerResponse(_))) {
+                  if *delay > 1 {
+                      log::info!("UDP self-check {addr} recovered");
+                      *delay = 1;
+                  }
+                  last_time_recv = Instant::now();
               }
           }
         }
