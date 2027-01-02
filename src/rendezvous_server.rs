@@ -1704,7 +1704,7 @@ async fn test_hbbs(addr: SocketAddr, delay: &mut u64) -> ResultType<()> {
           reply = socket.next() => {
               let Some(packet) = reply else { bail!("UDP probe socket closed"); };
               let (bytes, from) = packet?;
-              if from == addr && matches!(RendezvousMessage::parse_from_bytes(&bytes).ok().and_then(|m| m.union),
+              if from == hbb_common::TargetAddr::Ip(addr) && matches!(RendezvousMessage::parse_from_bytes(&bytes).ok().and_then(|m| m.union),
                   Some(rendezvous_message::Union::RegisterPeerResponse(_))) {
                   if *delay > 1 {
                       log::info!("UDP self-check {addr} recovered");
